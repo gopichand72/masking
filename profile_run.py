@@ -1,9 +1,9 @@
 r"""python profile_run.py [image.bmp]  -> prints the 25 slowest functions of one full run (segmentation + inpaint).
-Without an argument the first image found in INPUT_PATH (set at the top of seg_v12.py) is used."""
+Without an argument the first image found in INPUT_PATH (set at the top of seg_v13_gpu.py) is used."""
 import sys, cProfile, pstats, time
 from pathlib import Path
 import numpy as np, cv2
-import seg_v12 as S
+import seg_v13_gpu as S
 
 if len(sys.argv) > 1:
     path = Path(sys.argv[1])
@@ -24,4 +24,4 @@ def run():
 run()                                   # warm-up (CUDA init, caches)
 t = time.perf_counter(); run(); print(f"second run: {time.perf_counter()-t:.2f} s\n")
 pr = cProfile.Profile(); pr.enable(); run(); pr.disable()
-pstats.Stats(pr).sort_stats("cumulative").print_stats(25)
+pstats.Stats(pr).sort_stats("tottime").print_stats(30)

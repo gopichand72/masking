@@ -3,4 +3,7 @@
 !*.py
 !.gitignore
 !.readme.md
+compare mask.py
+profile_run.py
+profile_run_v12.py
 !.md

@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 
 _DEV = None
+POLAR_RHO_SMOOTH = False   # True = extra smoothing across the rim direction away from the rim line (removes rim-parallel streaks, but may soften real structure)
 
 
 def device():
@@ -167,10 +168,24 @@ class Polar:
         rad = self.r + self.rho0 + i                                 # (Nr)
         X = self.cx + rad[:, None] * torch.cos(th_g)[None, :]
         Y = self.cy + rad[:, None] * torch.sin(th_g)[None, :]
-        self.grid = torch.stack([2 * X / (self.W - 1) - 1, 2 * Y / (self.H - 1) - 1], -1)[None]
+        self.X, self.Y = X, Y
 
-    def strip(self, full):                       # full (1,C,H,W) -> (1,C,Nr,Nt)
-        return F.grid_sample(full, self.grid, mode="bilinear", padding_mode="border", align_corners=True)
+    def sample(self, full_hwc, region_f, y0, x0):
+        """strip of the image (1,C,Nr,Nt) and of the hole mask (bool 1,1,Nr,Nt). Only the bounding box of the
+        strip is converted to float, never the whole image."""
+        bx0 = int(max(math.floor(float(self.X.min())) - 1, 0)); bx1 = int(min(math.ceil(float(self.X.max())) + 2, self.W))
+        by0 = int(max(math.floor(float(self.Y.min())) - 1, 0)); by1 = int(min(math.ceil(float(self.Y.max())) + 2, self.H))
+        sh, sw = by1 - by0, bx1 - bx0
+        sub = full_hwc[by0:by1, bx0:bx1].permute(2, 0, 1)[None].float()
+        rsub = torch.zeros((1, 1, sh, sw), device=sub.device)
+        rh, rw = region_f.shape[-2:]
+        oy0, oy1, ox0, ox1 = max(y0, by0), min(y0 + rh, by1), max(x0, bx0), min(x0 + rw, bx1)
+        if oy1 > oy0 and ox1 > ox0:
+            rsub[:, :, oy0 - by0:oy1 - by0, ox0 - bx0:ox1 - bx0] = region_f[:, :, oy0 - y0:oy1 - y0, ox0 - x0:ox1 - x0]
+        grid = torch.stack([2 * (self.X - bx0) / max(sw - 1, 1) - 1, 2 * (self.Y - by0) / max(sh - 1, 1) - 1], -1)[None]
+        S = F.grid_sample(sub, grid, mode="bilinear", padding_mode="border", align_corners=True)
+        Hs = F.grid_sample(rsub, grid, mode="bilinear", padding_mode="border", align_corners=True) > 0.3
+        return S, Hs
 
     def back_grid(self, ys, xs, dev):            # crop pixel coords (global) -> grid for sampling the strip
         dx, dy = xs - self.cx, ys - self.cy
@@ -180,6 +195,43 @@ class Polar:
         v = torch.hypot(dx, dy) - self.r - self.rho0
         g = torch.stack([2 * u / max(self.Nt - 1, 1) - 1, 2 * v / max(self.Nr - 1, 1) - 1], -1)[None]
         return g, u
+
+
+def clone_fill(flat, valid, region, ring_w):
+    """Fill the hole with a shifted copy of nearby REAL texture (dark print dots etc.), then correct the
+    low frequencies so it joins seamlessly. Returns None when the surroundings are flat (smooth fill is fine)
+    or no clean source area exists."""
+    h, w = flat.shape[-2:]
+    ys, xs = torch.nonzero(region[0, 0], as_tuple=True)
+    if ys.numel() == 0:
+        return None
+    y0, y1, x0, x1 = int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
+    bh, bw = y1 - y0 + 1, x1 - x0 + 1
+    lum = flat.mean(1, keepdim=True)
+    ringm = (dilate(region.float(), 2 * ring_w + 1) > 0.5) & ~region
+    if int(ringm.sum()) < 100 or float(lum[ringm].std()) < 6.0:
+        return None
+    ls = blur(lum, 1.0)
+    gap = 2 * ring_w
+    n_reg = float(region.sum())
+    best, best_sc = None, None
+    for k in (1.0, 1.6):
+        for uy, ux in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            dy, dx = int(round(uy * (bh + gap) * k)), int(round(ux * (bw + gap) * k))
+            if y0 - dy < 0 or y1 - dy >= h or x0 - dx < 0 or x1 - dx >= w:   # source box must lie inside the crop
+                continue
+            sv = torch.roll(valid, (dy, dx), (2, 3))
+            if float((sv * region.float()).sum()) / n_reg < 0.995:           # source must be clean
+                continue
+            sc = float((torch.roll(ls, (dy, dx), (2, 3))[ringm] - ls[ringm]).abs().mean())
+            if best_sc is None or sc < best_sc:
+                best, best_sc = (dy, dx), sc
+    if best is None:
+        return None
+    src = torch.roll(flat, best, (2, 3))
+    vd = valid * torch.roll(valid, best, (2, 3))
+    delta = pushpull(flat - src, vd)
+    return src + delta
 
 
 # ---------------------------------------------------------------- the inpainter
@@ -204,6 +256,7 @@ def inpaint_gpu(color, mask, circle=None, px_scale=1.0, p=None, seed=0):
     halo_ring, halo_iters, halo_k = max(2, Pm(5)), int(p.inpaint_halo_iters), float(p.inpaint_halo_k)
     polar_in, polar_out, ramp = Pm(p.inpaint_polar_in), Pm(p.inpaint_polar_out), max(1, Pm(30))
     sig_t, sig_r = max(2.0, 6.0 * s), max(0.8, 0.4 * s)
+    sig_r_far, fade = max(2.0, 2.5 * s), max(rim_band, 4.0 * s)
 
     m = np.asarray(mask) > 0
     out = arr.copy()
@@ -211,7 +264,7 @@ def inpaint_gpu(color, mask, circle=None, px_scale=1.0, p=None, seed=0):
     if not m.any():
         return (out[..., 0] if gray else out), region_full
 
-    full = torch.from_numpy(arr).to(dev).permute(2, 0, 1)[None].float().contiguous()   # (1,C,H,W)
+    full = torch.from_numpy(arr).to(dev)                                                 # (H,W,C) uint8, stays uint8
     gen = torch.Generator(device=dev).manual_seed(seed)
 
     # ---- crops: bbox of every component + margin, overlapping boxes merged
@@ -236,7 +289,7 @@ def inpaint_gpu(color, mask, circle=None, px_scale=1.0, p=None, seed=0):
 
     for (x0, y0, x1, y1) in boxes:
         h, w = y1 - y0, x1 - x0
-        crop = full[:, :, y0:y1, x0:x1]
+        crop = full[y0:y1, x0:x1].permute(2, 0, 1)[None].float().contiguous()
         lum = crop.mean(1, keepdim=True)
         hole = torch.from_numpy(m[y0:y1, x0:x1].astype(np.float32)).to(dev)[None, None]
         if grow > 0:
@@ -290,7 +343,10 @@ def inpaint_gpu(color, mask, circle=None, px_scale=1.0, p=None, seed=0):
 
         # ---- 2-D fill (flattened) + grain
         fill2d = pushpull(flat, valid)
-        if p.inpaint_noise and p.inpaint_noise_gain > 0:
+        cloned = clone_fill(flat, valid, region, max(4, Pm(8))) if getattr(p, "inpaint_clone", True) else None
+        if cloned is not None:
+            fill2d = cloned
+        elif p.inpaint_noise and p.inpaint_noise_gain > 0:
             ring = (dilate(region.float(), 2 * 25 + 1) > 0.5) & ~region
             if ring.sum() > 100:
                 hpc = flat - blur(flat, 1.5)
@@ -309,14 +365,20 @@ def inpaint_gpu(color, mask, circle=None, px_scale=1.0, p=None, seed=0):
                 P = Polar(circle, (ys + y0).astype(np.float64), (xs + x0).astype(np.float64), padp,
                           -polar_in, polar_out, (H, W), dev)
                 if P.Nr >= 6 and P.Nt >= 6:
-                    S = P.strip(full)
-                    rfull = torch.zeros((1, 1, H, W), device=dev)
-                    rfull[:, :, y0:y1, x0:x1] = region.float()
-                    Hs = P.strip(rfull) > 0.3
+                    S, Hs = P.sample(full, region.float(), y0, x0)
                     vs = (~Hs).float()
-                    Ss, _ = blur_norm(S, vs, sig_t, sig_r)
-                    F_row, ok = interp_rows(Ss, ~Hs)
-                    F_row = torch.where(ok, F_row, Ss)
+                    Ss, _ = blur_norm(S, vs, sig_t, sig_r)              # sharp across the rim line
+                    F1, ok = interp_rows(Ss, ~Hs)
+                    F1 = torch.where(ok, F1, Ss)
+                    if POLAR_RHO_SMOOTH:                                # smooth away from the rim line (no rim-parallel streaks)
+                        Ss2, _ = blur_norm(S, vs, sig_t, sig_r_far)
+                        F2, _ = interp_rows(Ss2, ~Hs)
+                        F2 = torch.where(ok, F2, Ss2)
+                        rho_i = (P.rho0 + torch.arange(P.Nr, device=dev, dtype=torch.float32)).abs().view(1, 1, -1, 1)
+                        w_line = (1.0 - (rho_i - rim_band) / fade).clamp(0, 1)
+                        F_row = w_line * F1 + (1 - w_line) * F2
+                    else:
+                        F_row = F1
                     if p.inpaint_grain > 0 and p.inpaint_noise:
                         hps = S - blur(S, 1.5)
                         sdp = torch.stack([torch.tensor(mad_sd(hps[0, c][(~Hs)[0, 0]]), device=dev) for c in range(C)]).view(1, C, 1, 1)
